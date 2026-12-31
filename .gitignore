@@ -30,6 +30,11 @@ yarn-error.log*
 
 # env files
 .env*
+.dev.vars*
+
+# cloudflare / open-next
+/.open-next/
+/.wrangler/
 
 # typescript
 *.tsbuildinfo
