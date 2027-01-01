@@ -1235,3 +1235,112 @@ export function renderPolygonDemoWallVisualization({
 
   return outCanvas
 }
+
+/**
+ * Extracts a perspective-rectified, wall-only texture for 3D room mapping.
+ * Excludes any detected floor region so floor pixels never appear on 3D walls,
+ * while preserving foreground objects (doors, windows, curtains, sofas, etc.)
+ * that overlap the wall region. Zero AI calls.
+ */
+export function extractWallTextureFor3D({
+  sourceImage,
+  wallPolygons = [],
+  floorPolygon = [],
+  outputWidth = 1024,
+  outputHeight = 768,
+}: {
+  sourceImage: HTMLImageElement
+  wallPolygons?: Point2D[][]
+  floorPolygon?: Point2D[]
+  outputWidth?: number
+  outputHeight?: number
+}): string | null {
+  if (typeof document === 'undefined' || !sourceImage) return null
+  const primaryPoly = wallPolygons.find((p) => Array.isArray(p) && p.length >= 3)
+  if (!primaryPoly) return null
+
+  const quad = orderQuadCorners(primaryPoly)
+  if (!quad || quad.length !== 4) return null
+
+  // If a floor polygon is detected, clamp wall bottom corners above the floor top edge
+  const [tl, tr, brRaw, blRaw] = quad
+  let br = { ...brRaw }
+  let bl = { ...blRaw }
+  if (Array.isArray(floorPolygon) && floorPolygon.length >= 3) {
+    const floorTopY = Math.min(...floorPolygon.map((p) => p.y))
+    if (floorTopY > 0.25 && floorTopY < 0.98) {
+      br.y = Math.min(br.y, floorTopY)
+      bl.y = Math.min(bl.y, floorTopY)
+    }
+  }
+  const safeQuad = [tl, tr, br, bl]
+
+  const srcW = sourceImage.naturalWidth || sourceImage.width || 1200
+  const srcH = sourceImage.naturalHeight || sourceImage.height || 800
+
+  // Draw sourceImage onto an offscreen canvas so drawTexturedTriangle can sample it
+  const srcCanvas = document.createElement('canvas')
+  srcCanvas.width = srcW
+  srcCanvas.height = srcH
+  srcCanvas.getContext('2d')!.drawImage(sourceImage, 0, 0, srcW, srcH)
+
+  const outCanvas = document.createElement('canvas')
+  outCanvas.width = outputWidth
+  outCanvas.height = outputHeight
+  const ctx = outCanvas.getContext('2d')!
+
+  const steps = 16
+  for (let iy = 0; iy < steps; iy++) {
+    for (let ix = 0; ix < steps; ix++) {
+      const u0 = ix / steps
+      const v0 = iy / steps
+      const u1 = (ix + 1) / steps
+      const v1 = (iy + 1) / steps
+
+      const s00 = bilerpQuad(safeQuad, u0, v0, srcW, srcH)
+      const s10 = bilerpQuad(safeQuad, u1, v0, srcW, srcH)
+      const s11 = bilerpQuad(safeQuad, u1, v1, srcW, srcH)
+      const s01 = bilerpQuad(safeQuad, u0, v1, srcW, srcH)
+
+      const dx0 = u0 * outputWidth
+      const dy0 = v0 * outputHeight
+      const dx1 = u1 * outputWidth
+      const dy1 = v1 * outputHeight
+
+      drawTexturedTriangle(
+        ctx,
+        srcCanvas,
+        dx0,
+        dy0,
+        dx1,
+        dy0,
+        dx1,
+        dy1,
+        s00.x,
+        s00.y,
+        s10.x,
+        s10.y,
+        s11.x,
+        s11.y
+      )
+      drawTexturedTriangle(
+        ctx,
+        srcCanvas,
+        dx0,
+        dy0,
+        dx1,
+        dy1,
+        dx0,
+        dy1,
+        s00.x,
+        s00.y,
+        s11.x,
+        s11.y,
+        s01.x,
+        s01.y
+      )
+    }
+  }
+
+  return outCanvas.toDataURL('image/jpeg', 0.9)
+}

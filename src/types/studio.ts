@@ -96,10 +96,20 @@ export interface ExclusionObject {
   h?: number
 }
 
+export interface FloorSegmentation {
+  detected: boolean
+  confidence?: number
+  uncertain?: boolean
+  polygon: Point2D[]
+}
+
 export interface RoomAnalysis {
   roomType?: string
   lighting?: string
+  uncertainty?: string
   walls?: WallPolygon[]
+  floor?: FloorSegmentation
+  ceiling?: { detected: boolean; polygon: Point2D[] }
   exclusions?: ExclusionObject[]
 }
 

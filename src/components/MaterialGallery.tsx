@@ -91,11 +91,11 @@ export default function MaterialGallery({
           </div>
         </div>
 
-        <div className="mt-8 flex flex-wrap gap-2">
+        <div className="mt-6 flex gap-2 overflow-x-auto pb-1 sm:mt-8 sm:flex-wrap sm:overflow-visible sm:pb-0">
           <button
             type="button"
             onClick={() => onCategoryChange('all')}
-            className={`rounded-full px-4 py-2 text-xs font-semibold transition ${
+            className={`shrink-0 rounded-full px-4 py-2 text-xs font-semibold transition ${
               activeCategory === 'all'
                 ? 'bg-[#1C1B19] text-white shadow-xs'
                 : 'border border-[#DFD7CA] bg-white text-[#4A4640] hover:border-[#1C1B19]'
@@ -108,7 +108,7 @@ export default function MaterialGallery({
               key={cat.id}
               type="button"
               onClick={() => onCategoryChange(cat.id)}
-              className={`rounded-full px-4 py-2 text-xs font-semibold transition ${
+              className={`shrink-0 rounded-full px-4 py-2 text-xs font-semibold transition ${
                 activeCategory === cat.id
                   ? 'bg-[#1C1B19] text-white shadow-xs'
                   : 'border border-[#DFD7CA] bg-white text-[#4A4640] hover:border-[#1C1B19]'
@@ -120,14 +120,14 @@ export default function MaterialGallery({
         </div>
 
         {activeCatObj && (
-          <div className="mt-4 flex flex-wrap items-center gap-2 rounded-2xl border border-[#E5DDD0] bg-white/80 p-3">
-            <span className="px-2 text-[11px] font-semibold uppercase tracking-wider text-[#80796E]">
+          <div className="mt-4 flex items-center gap-2 overflow-x-auto rounded-2xl border border-[#E5DDD0] bg-white/80 p-3 sm:flex-wrap">
+            <span className="shrink-0 px-2 text-[11px] font-semibold uppercase tracking-wider text-[#80796E]">
               Subcategories:
             </span>
             <button
               type="button"
               onClick={() => onFilterChange({ ...filters, subcategory: 'all' })}
-              className={`rounded-full px-3 py-1 text-xs font-medium transition ${
+              className={`shrink-0 rounded-full px-3 py-1 text-xs font-medium transition ${
                 filters.subcategory === 'all'
                   ? 'bg-[#B68F5E] text-white'
                   : 'bg-[#F4EFE8] text-[#4A4640] hover:bg-[#EAE2D6]'
@@ -140,7 +140,7 @@ export default function MaterialGallery({
                 key={sub}
                 type="button"
                 onClick={() => onFilterChange({ ...filters, subcategory: sub })}
-                className={`rounded-full px-3 py-1 text-xs font-medium transition ${
+                className={`shrink-0 rounded-full px-3 py-1 text-xs font-medium transition ${
                   filters.subcategory === sub
                     ? 'bg-[#B68F5E] text-white'
                     : 'bg-[#F4EFE8] text-[#4A4640] hover:bg-[#EAE2D6]'

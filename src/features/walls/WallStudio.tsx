@@ -10,11 +10,14 @@ import {
   Expand,
   Eye,
   FolderPlus,
+  Grid3X3,
   Heart,
   ImagePlus,
   Loader2,
   Maximize2,
   Minus,
+  PanelRightClose,
+  PanelRightOpen,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -29,6 +32,15 @@ import {
   ZoomOut,
 } from 'lucide-react'
 import RoomCube3D from '@/features/room-3d/RoomCube3D'
+import StudioStepper, { type StudioStep } from '@/features/walls/StudioStepper'
+import WallUploadStep, {
+  isWallScanned,
+  type SequentialScanStatus,
+} from '@/features/walls/WallUploadStep'
+import MaterialPreviewModal from '@/features/walls/MaterialPreviewModal'
+import SavedProjectsModal, { type SavedRoomSummary } from '@/features/walls/SavedProjectsModal'
+import WallPreviewModal from '@/features/walls/WallPreviewModal'
+import RemovePhotoConfirmModal from '@/features/walls/RemovePhotoConfirmModal'
 import { apiUrl } from '@/lib/api'
 import {
   computeSurfaceLayout,
@@ -39,6 +51,7 @@ import { getSampleRooms } from '@/features/room-3d/sampleRooms'
 import {
   buildWallEditMaskDataUrl,
   computePerspectiveGridLines,
+  extractWallTextureFor3D,
   getMaterialPreviewDataUrl,
   imageElementToPngDataUrl,
   loadImageElement,
@@ -93,6 +106,7 @@ const CATEGORY_SHORT_LABELS: Record<string, string> = {
 
 const LAST_PROJECT_KEY = 'atelier_last_project_id'
 const LAST_ROOM_KEY = 'atelier_last_room_id'
+const REQUIRED_WALL_SLOTS: WallSlot[] = ['front', 'left', 'right', 'back']
 
 const DEFAULT_GRID_CONFIG: GridConfig = {
   showGrid: true,
@@ -232,7 +246,34 @@ export default function WallStudio({
   const [activeWallSlot, setActiveWallSlot] = useState<WallSlot>('front')
   const [selectedWallIds, setSelectedWallIds] = useState<string[]>([])
   const [studioWorkspaceView, setStudioWorkspaceView] = useState<'3d' | 'wall'>('wall')
+  const [workflowStep, setWorkflowStep] = useState<StudioStep>(1)
+  const [isRestoringRoom, setIsRestoringRoom] = useState(true)
+  const [is3DCreated, setIs3DCreated] = useState(false)
+  const [show3DGrid, setShow3DGrid] = useState(true)
+  const [roomNeedsUpdate, setRoomNeedsUpdate] = useState(false)
+  const [wallPreviewTarget, setWallPreviewTarget] = useState<{
+    wall: RoomWall
+    title: string
+  } | null>(null)
+  const [removePhotoTarget, setRemovePhotoTarget] = useState<{
+    wall: RoomWall
+    title: string
+  } | null>(null)
+  const [advancedMode, setAdvancedMode] = useState(false)
+  const [scanQueueState, setScanQueueState] = useState<Record<string, SequentialScanStatus>>({})
+  const [isScanningAll, setIsScanningAll] = useState(false)
+  const [scanProgressText, setScanProgressText] = useState('')
+  const [previewModalMaterial, setPreviewModalMaterial] = useState<Material | null>(null)
+  const [savedProjectsOpen, setSavedProjectsOpen] = useState(false)
+  const [savedProjectsLoading, setSavedProjectsLoading] = useState(false)
+  const [savedRoomsList, setSavedRoomsList] = useState<SavedRoomSummary[]>([])
+  const [undoStack, setUndoStack] = useState<string[]>([])
+  const [redoStack, setRedoStack] = useState<string[]>([])
+  const [autoSaveStatus, setAutoSaveStatus] = useState('')
+  const snapshot3DFnRef = useRef<(() => string | null) | null>(null)
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false)
   const [roomPreviewMap, setRoomPreviewMap] = useState<Record<string, string>>({})
+  const [room3DTextureMap, setRoom3DTextureMap] = useState<Record<string, string>>({})
   const [pendingBulkAction, setPendingBulkAction] = useState<{
     targetIds?: string[]
     material?: Material
@@ -343,7 +384,7 @@ export default function WallStudio({
   const stepHorizontalGrid = (delta: number) => {
     setGridConfig((g) => {
       const base = g.mode === 'custom' ? g.cols : effectiveCols
-      const nextCols = Math.min(50, Math.max(1, base + delta))
+      const nextCols = Math.min(100, Math.max(1, base + delta))
       return {
         ...g,
         mode: 'custom',
@@ -354,10 +395,21 @@ export default function WallStudio({
     })
   }
 
+  const setHorizontalGridExact = (val: number) => {
+    const clamped = Math.min(100, Math.max(1, Math.round(Number(val) || 1)))
+    setGridConfig((g) => ({
+      ...g,
+      mode: 'custom',
+      cols: clamped,
+      rows: g.mode === 'custom' ? g.rows : effectiveRows,
+      tileWidthMm: Math.max(50, Math.round(surfaceDimsMm.surfaceWidthMm / clamped)),
+    }))
+  }
+
   const stepVerticalGrid = (delta: number) => {
     setGridConfig((g) => {
       const base = g.mode === 'custom' ? g.rows : effectiveRows
-      const nextRows = Math.min(50, Math.max(1, base + delta))
+      const nextRows = Math.min(100, Math.max(1, base + delta))
       return {
         ...g,
         mode: 'custom',
@@ -368,9 +420,26 @@ export default function WallStudio({
     })
   }
 
+  const setVerticalGridExact = (val: number) => {
+    const clamped = Math.min(100, Math.max(1, Math.round(Number(val) || 1)))
+    setGridConfig((g) => ({
+      ...g,
+      mode: 'custom',
+      cols: g.mode === 'custom' ? g.cols : effectiveCols,
+      rows: clamped,
+      tileHeightMm: Math.max(50, Math.round(surfaceDimsMm.surfaceHeightMm / clamped)),
+    }))
+  }
+
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const stageRef = useRef<HTMLDivElement | null>(null)
   const loadedImageRef = useRef<HTMLImageElement | null>(null)
+  const loadedImageMetaRef = useRef<{ wallId: string | null; url: string }>({
+    wallId: null,
+    url: '',
+  })
+  const isHydratingWallRef = useRef(false)
+  const restoreRequestIdRef = useRef(0)
   const activeObjectUrlRef = useRef<string | null>(null)
   const inFlightWallScansRef = useRef<Set<string>>(new Set())
   const scanAbortControllerRef = useRef<AbortController | null>(null)
@@ -393,8 +462,32 @@ export default function WallStudio({
     [customMaterials, materials]
   )
 
+  const build3DTextureForWall = useCallback(
+    async (rw: RoomWall, designedUrl: string | null = null): Promise<string | null> => {
+      const srcUrl = designedUrl || rw.design?.savedPreview || rw.originalImage
+      if (!srcUrl) return null
+      if (rw.wallSlot === 'floor') return srcUrl
+      const wallPolys = (rw.walls || []).filter((w) => w.selected).map((w) => w.polygon)
+      if (wallPolys.length === 0) return null
+      const img = await loadImageElement(srcUrl)
+      if (!img) return null
+      const floorPoly = rw.scan?.floor?.detected ? rw.scan.floor.polygon : []
+      return extractWallTextureFor3D({
+        sourceImage: img,
+        wallPolygons: wallPolys,
+        floorPolygon: floorPoly,
+      })
+    },
+    []
+  )
+
   const renderRoomWallPreview = useCallback(
-    async (rw: RoomWall, mat: Material, gridOverride: RoomWallDesign | null = null) => {
+    async (
+      rw: RoomWall,
+      mat: Material,
+      gridOverride: RoomWallDesign | null = null,
+      includeGridLines = true
+    ) => {
       if (mat?.isCustom && mat?.referenceImage) {
         await loadImageElement(mat.referenceImage)
       }
@@ -413,8 +506,8 @@ export default function WallStudio({
             material: mat,
             variation: VARIATIONS.find((v) => v.id === (d.variation || 'natural')) || VARIATIONS[0],
             gridConfig: {
-              showGrid: d.showGrid ?? true,
-              showGridLines: d.showGridLines ?? true,
+              showGrid: includeGridLines ? (d.showGrid ?? true) : false,
+              showGridLines: includeGridLines ? (d.showGridLines ?? true) : false,
               cols: d.gridColumns ?? 8,
               rows: d.gridRows ?? 4,
               groutMm: d.groutGap ?? 3,
@@ -440,11 +533,18 @@ export default function WallStudio({
   )
 
   const loadRoomWallIntoEditor = useCallback(
-    (rw: RoomWall, materialsPool: Material[] | null = null) => {
+    (rw: RoomWall, materialsPool: Material[] | null = null, roomIdOverride: string | null = null) => {
       if (!rw) return
+      isHydratingWallRef.current = true
+      loadedImageRef.current = null
+      loadedImageMetaRef.current = { wallId: rw.id, url: '' }
       setActiveRoomWallId(rw.id)
       setActiveWallSlot(rw.wallSlot || 'front')
       setImageHash(rw.imageHash || rw.id)
+      const targetRoomId = roomIdOverride || roomProject?.id
+      if (targetRoomId && typeof window !== 'undefined') {
+        localStorage.setItem(`atelier_last_wall_${targetRoomId}`, rw.id)
+      }
       setOriginalImage({
         url: rw.originalImage,
         name: rw.wallName,
@@ -494,6 +594,11 @@ export default function WallStudio({
       const pool = materialsPool || allMaterials
       const mat = pool.find((m) => m.id === d.materialId) || null
       const hasValidMask = wallPolys.some((w) => w.selected && w.polygon?.length >= 3)
+      const existingPreview = roomPreviewMap[rw.id] || d.savedPreview || null
+      setDesignedImage(hasValidMask && mat ? existingPreview : null)
+      setResultMode(hasValidMask && mat && existingPreview ? 'local' : null)
+      setViewMode(hasValidMask && mat && existingPreview ? 'compare' : 'original')
+
       if (mat && hasValidMask) {
         if (mat.isCustom && mat.referenceImage) {
           loadImageElement(mat.referenceImage).then(() => {
@@ -505,104 +610,144 @@ export default function WallStudio({
           onSelectMaterial(mat)
         }
       } else {
-        setDesignedImage(null)
-        setResultMode(null)
-        setViewMode('original')
+        setPendingMaterial(null)
+        onSelectMaterial(null)
       }
+      setTimeout(() => {
+        isHydratingWallRef.current = false
+      }, 0)
     },
-    [allMaterials, onSelectMaterial]
+    [allMaterials, onSelectMaterial, roomPreviewMap, roomProject?.id]
   )
+
+  const missingRequirements = useMemo(() => {
+    const wallsList = roomProject?.walls || []
+    const missing: string[] = []
+    const slotNames: Record<WallSlot, string> = {
+      front: 'Front Wall',
+      left: 'Left Wall',
+      right: 'Right Wall',
+      back: 'Back Wall',
+      floor: 'Floor',
+    }
+    for (const slot of REQUIRED_WALL_SLOTS) {
+      const rw = wallsList.find((w) => w.wallSlot === slot)
+      if (!rw) {
+        missing.push(`${slotNames[slot]} photo`)
+      } else if (!isWallScanned(rw)) {
+        missing.push(`${slotNames[slot]} scan`)
+      }
+    }
+    return missing
+  }, [roomProject])
+
+  const uploadedRequiredCount = useMemo(() => {
+    const wallsList = roomProject?.walls || []
+    return REQUIRED_WALL_SLOTS.filter((slot) => wallsList.some((w) => w.wallSlot === slot)).length
+  }, [roomProject])
+
+  const scannedRequiredCount = useMemo(() => {
+    const wallsList = roomProject?.walls || []
+    return REQUIRED_WALL_SLOTS.filter((slot) =>
+      isWallScanned(wallsList.find((w) => w.wallSlot === slot))
+    ).length
+  }, [roomProject])
+
+  const canCreate3DRoom = uploadedRequiredCount === 4 && scannedRequiredCount === 4
+
+  const computeWorkflowFromRoom = useCallback((room: RoomProject) => {
+    const wallsList = room.walls || []
+    const uploaded = REQUIRED_WALL_SLOTS.filter((slot) =>
+      wallsList.some((w) => w.wallSlot === slot)
+    ).length
+    const scanned = REQUIRED_WALL_SLOTS.filter((slot) =>
+      isWallScanned(wallsList.find((w) => w.wallSlot === slot))
+    ).length
+    const saved3D =
+      typeof window !== 'undefined' &&
+      localStorage.getItem(`atelier_3d_created_${room.id}`) === '1'
+    const savedGrid3D =
+      typeof window === 'undefined'
+        ? true
+        : localStorage.getItem(`atelier_3d_show_grid_${room.id}`) !== '0'
+    setShow3DGrid(savedGrid3D)
+
+    if (uploaded < 4) {
+      setIs3DCreated(false)
+      setStudioWorkspaceView('wall')
+      setWorkflowStep(1)
+    } else if (scanned < 4) {
+      setIs3DCreated(false)
+      setStudioWorkspaceView('wall')
+      setWorkflowStep(2)
+    } else if (!saved3D) {
+      setIs3DCreated(false)
+      setStudioWorkspaceView('wall')
+      setWorkflowStep(3)
+    } else {
+      setIs3DCreated(true)
+      setStudioWorkspaceView('3d')
+      setWorkflowStep(5)
+    }
+  }, [])
 
   useEffect(() => {
     refreshUsageStats()
     const savedRoomId = localStorage.getItem(LAST_ROOM_KEY)
-    if (savedRoomId) {
-      fetch(apiUrl(`/api/rooms/${savedRoomId}`))
-        .then((r) => (r.ok ? r.json() : null))
-        .then(async (data) => {
-          const room: RoomProject | undefined = data?.room
-          if (!room) return
-          setRoomProject(room)
-          setRoomNameDraft(room.roomName)
-          if (Array.isArray(room.customMaterials)) {
-            setCustomMaterials(room.customMaterials)
-            for (const cm of room.customMaterials) {
-              if (cm.referenceImage) await loadImageElement(cm.referenceImage)
-            }
-          }
-          if (room.walls?.length > 0) {
-            const combinedMats = [...(room.customMaterials || []), ...materials]
-            loadRoomWallIntoEditor(room.walls[0], combinedMats)
-            const previews: Record<string, string> = {}
-            for (const w of room.walls) {
-              const hasMask = Array.isArray(w.walls) && w.walls.some((p) => p.polygon?.length >= 3)
-              const m = combinedMats.find((item) => item.id === w.design?.materialId)
-              if (m && hasMask) {
-                const url = await renderRoomWallPreview(w, m)
-                if (url) previews[w.id] = url
-              }
-            }
-            setRoomPreviewMap(previews)
-          }
-          setStatusMessage(
-            `Restored room "${room.roomName}" (${room.walls?.length || 0} wall(s)) from database (0 AI calls).`
-          )
-        })
-        .catch(() => {})
+    if (!savedRoomId) {
+      setIsRestoringRoom(false)
       return
     }
-
-    const savedId = localStorage.getItem(LAST_PROJECT_KEY)
-    if (!savedId) return
-    fetch(apiUrl(`/api/wall/projects/${savedId}`))
+    const reqId = ++restoreRequestIdRef.current
+    fetch(apiUrl(`/api/rooms/${savedRoomId}`))
       .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        const proj = data?.project
-        if (!proj || !proj.original_image) return
-        const latest = proj.analyses?.[0]
-        setProjectId(proj.id)
-        setImageHash(proj.image_hash || proj.id)
-        setStudioWorkspaceView('wall')
-        setOriginalImage({
-          url: proj.original_image,
-          name: proj.room_label || 'Restored Room',
-          isObjectUrl: false,
-          isCustom: true,
-          naturalWidth: 16,
-          naturalHeight: 10,
-        })
-        if (latest) {
-          setRoomAnalysis(latest.analysis || null)
-          const rawWalls: WallPolygon[] = Array.isArray(latest.walls) ? latest.walls : []
-          const hasAnySelected = rawWalls.some((w) => w.selected)
-          setWalls(
-            rawWalls.map((w, idx) => ({
-              ...w,
-              selected: hasAnySelected ? Boolean(w.selected) : idx === 0,
-            }))
-          )
-          setExclusions(latest.exclusions || [])
-        }
-        const savedDesign = proj.generations?.[0] || proj.designs?.[0]
-        if (savedDesign) {
-          const mat = allMaterials.find((m) => m.id === savedDesign.material_id) || null
-          if (mat) {
-            setPendingMaterial(mat)
-            onSelectMaterial(mat)
-          }
-          if (savedDesign.variation) {
-            const vObj = VARIATIONS.find((v) => v.id === savedDesign.variation)
-            if (vObj) setActiveVariation(vObj)
-          }
-          if (savedDesign.generated_image) {
-            setDesignedImage(savedDesign.generated_image)
-            setResultMode(savedDesign.generation_provider === 'gemini' ? 'ai' : 'local')
-            setViewMode('compare')
+      .then(async (data) => {
+        if (reqId !== restoreRequestIdRef.current) return
+        const room: RoomProject | undefined = data?.room
+        if (!room) return
+        setRoomProject(room)
+        setRoomNameDraft(room.roomName)
+        if (Array.isArray(room.customMaterials)) {
+          setCustomMaterials(room.customMaterials)
+          for (const cm of room.customMaterials) {
+            if (cm.referenceImage) await loadImageElement(cm.referenceImage)
           }
         }
-        setStatusMessage('Restored saved room & wall analysis from database (0 AI calls).')
+        if (reqId !== restoreRequestIdRef.current) return
+        if (room.walls?.length > 0) {
+          const combinedMats = [...(room.customMaterials || []), ...materials]
+          const previews: Record<string, string> = {}
+          const tex3D: Record<string, string> = {}
+          for (const w of room.walls) {
+            const hasMask = Array.isArray(w.walls) && w.walls.some((p) => p.polygon?.length >= 3)
+            const m = combinedMats.find((item) => item.id === w.design?.materialId)
+            let designedUrl: string | null = null
+            if (m && hasMask) {
+              designedUrl = await renderRoomWallPreview(w, m, null, false)
+              if (designedUrl) previews[w.id] = designedUrl
+            }
+            const wallOnlyTex = await build3DTextureForWall(w, designedUrl)
+            if (wallOnlyTex) tex3D[w.id] = wallOnlyTex
+          }
+          if (reqId !== restoreRequestIdRef.current) return
+          setRoomPreviewMap(previews)
+          setRoom3DTextureMap(tex3D)
+          const savedWallId = localStorage.getItem(`atelier_last_wall_${room.id}`)
+          const targetWall =
+            room.walls.find((w) => w.id === savedWallId) || room.walls[0]
+          loadRoomWallIntoEditor(targetWall, combinedMats, room.id)
+        }
+        computeWorkflowFromRoom(room)
+        setStatusMessage(
+          `Restored room "${room.roomName}" (${room.walls?.length || 0} wall(s)) from database (0 AI calls).`
+        )
       })
       .catch(() => {})
+      .finally(() => {
+        if (reqId === restoreRequestIdRef.current) {
+          setIsRestoringRoom(false)
+        }
+      })
   }, [refreshUsageStats]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
@@ -623,6 +768,12 @@ export default function WallStudio({
     ) => {
       const imgEl = loadedImageRef.current
       if (!imgEl || !mat) return
+      if (
+        loadedImageMetaRef.current.wallId !== activeRoomWallId ||
+        loadedImageMetaRef.current.url !== originalImage.url
+      ) {
+        return
+      }
       const selectedPolys = activeWalls
         .filter((w) => w.selected && w.polygon?.length >= 3)
         .map((w) => w.polygon)
@@ -633,12 +784,26 @@ export default function WallStudio({
         return
       }
 
-      const cacheKey = `${imageHash}_${mat.id}_${variation.id}_${grid.cols}x${grid.rows}_${grid.groutMm}_${grid.groutColor}_${grid.groutOpacity}_${grid.groutStyle}_${grid.tilePattern}_${grid.showGrid}_${grid.showGridLines}_${grid.textureScale ?? 1}_${grid.textureRotation ?? 0}_${grid.textureOffsetX ?? 0}_${grid.textureOffsetY ?? 0}_${grid.textureBrightness ?? 1}_${grid.textureRepeat ?? 1}_${JSON.stringify(selectedPolys)}_${activeExclusions.length}`
+      const cacheKey = `${activeRoomWallId || 'single'}_${imageHash}_${mat.id}_${variation.id}_${grid.cols}x${grid.rows}_${grid.groutMm}_${grid.groutColor}_${grid.groutOpacity}_${grid.groutStyle}_${grid.tilePattern}_${grid.showGrid}_${grid.showGridLines}_${grid.textureScale ?? 1}_${grid.textureRotation ?? 0}_${grid.textureOffsetX ?? 0}_${grid.textureOffsetY ?? 0}_${grid.textureBrightness ?? 1}_${grid.textureRepeat ?? 1}_${JSON.stringify(selectedPolys)}_${activeExclusions.length}`
       if (previewCacheRef.current.has(cacheKey)) {
         const cachedUrl = previewCacheRef.current.get(cacheKey)!
         setDesignedImage(cachedUrl)
         if (activeRoomWallId) {
           setRoomPreviewMap((prev) => ({ ...prev, [activeRoomWallId]: cachedUrl }))
+          const activeRw = roomProject?.walls?.find((w) => w.id === activeRoomWallId)
+          if (activeRw) {
+            const clean3D = renderPolygonDemoWallVisualization({
+              sourceImage: imgEl,
+              wallPolygons: selectedPolys,
+              exclusions: activeExclusions,
+              material: mat,
+              variation,
+              gridConfig: { ...grid, showGrid: false, showGridLines: false },
+            }).toDataURL('image/png')
+            build3DTextureForWall(activeRw, clean3D).then((t) => {
+              if (t) setRoom3DTextureMap((prev) => ({ ...prev, [activeRoomWallId]: t }))
+            })
+          }
         }
         setResultMode('local')
         setViewMode('compare')
@@ -653,7 +818,7 @@ export default function WallStudio({
         exclusions: activeExclusions,
         material: mat,
         variation,
-        gridConfig: grid,
+        gridConfig: { ...grid, showGrid: false, showGridLines: false },
       })
       const url = outCanvas.toDataURL('image/png')
       if (previewCacheRef.current.size > 30) {
@@ -665,6 +830,20 @@ export default function WallStudio({
       setDesignedImage(url)
       if (activeRoomWallId) {
         setRoomPreviewMap((prev) => ({ ...prev, [activeRoomWallId]: url }))
+        const activeRw = roomProject?.walls?.find((w) => w.id === activeRoomWallId)
+        if (activeRw) {
+          const clean3D = renderPolygonDemoWallVisualization({
+            sourceImage: imgEl,
+            wallPolygons: selectedPolys,
+            exclusions: activeExclusions,
+            material: mat,
+            variation,
+            gridConfig: { ...grid, showGrid: false, showGridLines: false },
+          }).toDataURL('image/png')
+          build3DTextureForWall(activeRw, clean3D).then((t) => {
+            if (t) setRoom3DTextureMap((prev) => ({ ...prev, [activeRoomWallId]: t }))
+          })
+        }
       }
       setResultMode('local')
       setViewMode('compare')
@@ -693,8 +872,12 @@ export default function WallStudio({
   }, [selectedMaterial]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const syncActiveWallToRoom = useCallback(
-    async (designPatch: RoomWallDesign) => {
+    async (designPatch: RoomWallDesign, recordHistory = false) => {
       if (!roomProject || !activeRoomWallId) return
+      if (recordHistory) {
+        setUndoStack((s) => [...s.slice(-19), JSON.stringify(roomProject)])
+        setRedoStack([])
+      }
       setRoomProject((prev) => {
         if (!prev) return prev
         return {
@@ -710,6 +893,7 @@ export default function WallStudio({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ design: designPatch }),
         })
+        setAutoSaveStatus('Auto-saved')
       } catch {
         // Non-blocking
       }
@@ -728,7 +912,7 @@ export default function WallStudio({
         groutMm: effectiveGroutMm,
       })
     }
-    if (roomProject && activeRoomWallId) {
+    if (roomProject && activeRoomWallId && !isHydratingWallRef.current) {
       syncActiveWallToRoom({
         surfaceType: activeWallSlot === 'floor' ? 'floor' : 'wall',
         layoutMode: gridConfig.layoutMode,
@@ -789,18 +973,27 @@ export default function WallStudio({
 
   useEffect(() => {
     if (!originalImage.url) return
+    let cancelled = false
+    const targetWallId = activeRoomWallId
+    const targetUrl = originalImage.url
     const img = new Image()
     img.onload = () => {
+      if (cancelled) return
       loadedImageRef.current = img
+      loadedImageMetaRef.current = { wallId: targetWallId, url: targetUrl }
       setOriginalImage((prev) =>
-        prev.naturalWidth === img.naturalWidth && prev.naturalHeight === img.naturalHeight
+        prev.url !== targetUrl ||
+        (prev.naturalWidth === img.naturalWidth && prev.naturalHeight === img.naturalHeight)
           ? prev
           : { ...prev, naturalWidth: img.naturalWidth, naturalHeight: img.naturalHeight }
       )
       setImageLoadVersion((v) => v + 1)
     }
-    img.src = originalImage.url
-  }, [originalImage.url])
+    img.src = targetUrl
+    return () => {
+      cancelled = true
+    }
+  }, [originalImage.url, activeRoomWallId])
 
   useEffect(() => {
     if (
@@ -987,7 +1180,7 @@ export default function WallStudio({
       return
     }
 
-    if (roomProject && activeRoomWallId) {
+    if (roomProject && activeRoomWallId && !isHydratingWallRef.current) {
       setIsBusy(true)
       try {
         const { dataUrl } = await readAndOptimizeImage(file)
@@ -1113,6 +1306,11 @@ export default function WallStudio({
         setActiveRoomWallId(null)
         setSelectedWallIds([])
         setRoomPreviewMap({})
+        setScanQueueState({})
+        setScanProgressText('')
+        setIs3DCreated(false)
+        setStudioWorkspaceView('wall')
+        setWorkflowStep(1)
         localStorage.setItem(LAST_ROOM_KEY, data.room.id)
         setStatusMessage(`Created room project "${data.room.roomName}". Upload wall photos to begin.`)
       }
@@ -1146,7 +1344,15 @@ export default function WallStudio({
             }
           }
         }
-        setRoomPreviewMap(nextPreviews)
+        setRoomPreviewMap((prev) => ({ ...prev, ...nextPreviews }))
+        const next3D: Record<string, string> = {}
+        for (const w of data.room.walls as RoomWall[]) {
+          if (targetIds.includes(w.id) && nextPreviews[w.id]) {
+            const t = await build3DTextureForWall(w, nextPreviews[w.id])
+            if (t) next3D[w.id] = t
+          }
+        }
+        setRoom3DTextureMap((prev) => ({ ...prev, ...next3D }))
         setStatusMessage(`Applied "${mat.name}" to ${targetIds.length} wall(s) (0 AI calls).`)
       }
     } catch (err) {
@@ -1164,8 +1370,36 @@ export default function WallStudio({
     if (data.room) {
       setRoomProject(data.room)
       setSelectedWallIds((ids) => ids.filter((id) => id !== wallId))
-      if (wallId === activeRoomWallId && data.room.walls?.[0]) {
-        loadRoomWallIntoEditor(data.room.walls[0])
+      setRoomPreviewMap((prev) => {
+        const next = { ...prev }
+        delete next[wallId]
+        return next
+      })
+      setRoom3DTextureMap((prev) => {
+        const next = { ...prev }
+        delete next[wallId]
+        return next
+      })
+      const remainingReq = REQUIRED_WALL_SLOTS.filter((slot) =>
+        (data.room as RoomProject).walls.some((w) => w.wallSlot === slot)
+      ).length
+      if (remainingReq < 4) {
+        if (is3DCreated) setRoomNeedsUpdate(true)
+        localStorage.removeItem(`atelier_3d_created_${roomProject.id}`)
+        setIs3DCreated(false)
+        setStudioWorkspaceView('wall')
+        setWorkflowStep(1)
+        setStatusMessage(
+          'Wall photo removed. Upload a new photo and scan it to update your 3D room.'
+        )
+      }
+      if (wallId === activeRoomWallId) {
+        if (data.room.walls?.[0]) {
+          loadRoomWallIntoEditor(data.room.walls[0])
+        } else {
+          setActiveRoomWallId(null)
+          setDesignedImage(null)
+        }
       }
     }
   }
@@ -1256,6 +1490,9 @@ export default function WallStudio({
         if (activeRoomWallId === wallId || !activeRoomWallId) {
           loadRoomWallIntoEditor(data.wall)
         }
+        build3DTextureForWall(data.wall).then((t) => {
+          if (t) setRoom3DTextureMap((prev) => ({ ...prev, [data.wall.id]: t }))
+        })
         setStatusMessage(
           data.cached
             ? `Reused cached AI wall mask for "${data.wall.wallName}" (0 new AI calls).`
@@ -1312,6 +1549,21 @@ export default function WallStudio({
       let targetWall: RoomWall | null = null
 
       if (existingOnSlot) {
+        for (const key of Array.from(previewCacheRef.current.keys())) {
+          if (key.startsWith(`${existingOnSlot.id}_`)) {
+            previewCacheRef.current.delete(key)
+          }
+        }
+        setRoomPreviewMap((prev) => {
+          const next = { ...prev }
+          delete next[existingOnSlot.id]
+          return next
+        })
+        setRoom3DTextureMap((prev) => {
+          const next = { ...prev }
+          delete next[existingOnSlot.id]
+          return next
+        })
         const res = await fetch(apiUrl(`/api/rooms/${targetRoomId}/walls/${existingOnSlot.id}`), {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
@@ -1355,18 +1607,13 @@ export default function WallStudio({
         }
       }
       setActiveWallSlot(slot)
-      if (targetWall && !isFloorSlot && targetRoomId) {
-        const hasCachedMask =
-          (targetWall.scanStatus === 'cached_scan_reused' ||
-            targetWall.scanStatus === 'cached' ||
-            targetWall.scanStatus === 'scan_completed') &&
-          Array.isArray(targetWall.walls) &&
-          targetWall.walls.length > 0
-        if (!hasCachedMask) {
-          await scanRoomWallById(targetRoomId, targetWall.id, width, height, false)
-        } else {
-          setStatusMessage(`Reused cached AI mask for ${slot.toUpperCase()} wall (0 new AI calls).`)
-        }
+      if (targetWall && !isFloorSlot) {
+        setScanQueueState((prev) => ({ ...prev, [targetWall!.id]: 'photo_added' }))
+        setStatusMessage(
+          `Photo added for ${slot.toUpperCase()} wall. Click "Sabhi Walls Scan Karein" when ready.`
+        )
+      } else if (isFloorSlot) {
+        setStatusMessage('Optional floor photo added (ready for 3D room).')
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unknown error'
@@ -1578,7 +1825,7 @@ export default function WallStudio({
         groutMm: nextLayout.effectiveGroutMm,
       })
     }
-    if (roomProject && activeRoomWallId) {
+    if (roomProject && activeRoomWallId && !isHydratingWallRef.current) {
       syncActiveWallToRoom({
         materialId: mat.id,
         materialType: mat.materialType || mat.subcategory || null,
@@ -1589,7 +1836,7 @@ export default function WallStudio({
         gridRows: nextLayout.rows,
         showGrid: nextLayout.showGrid,
         designStatus: hasSelectedWall ? 'designed' : 'draft',
-      })
+      }, true)
     }
   }
 
@@ -1770,7 +2017,171 @@ export default function WallStudio({
     }
   }
 
+  const handleScanAllWalls = async () => {
+    if (!roomProject || isScanningAll) return
+    const wallTargets = roomProject.walls.filter((w) => w.wallSlot !== 'floor')
+    if (wallTargets.length === 0) return
+
+    const isAlreadyDone = (w: RoomWall) =>
+      w.scanStatus === 'scan_completed' ||
+      w.scanStatus === 'cached_scan_reused' ||
+      w.scanStatus === 'scanned' ||
+      w.scanStatus === 'cached'
+
+    const pending = wallTargets.filter((w) => !isAlreadyDone(w))
+    if (pending.length === 0) {
+      setWorkflowStep(3)
+      return
+    }
+
+    setIsScanningAll(true)
+    setWorkflowStep(2)
+    let doneCount = wallTargets.length - pending.length
+    const total = wallTargets.length
+    setScanProgressText(`${doneCount} of ${total} Walls Scan Ho Chuki Hain`)
+
+    const initialQueue: Record<string, SequentialScanStatus> = {}
+    for (const w of pending) initialQueue[w.id] = 'waiting'
+    setScanQueueState((prev) => ({ ...prev, ...initialQueue }))
+
+    for (const w of pending) {
+      setScanQueueState((prev) => ({ ...prev, [w.id]: 'scanning' }))
+      const result = await scanRoomWallById(roomProject.id, w.id, null, null, false)
+      if (result) {
+        doneCount += 1
+        setScanQueueState((prev) => ({ ...prev, [w.id]: 'scan_complete' }))
+      } else {
+        setScanQueueState((prev) => ({ ...prev, [w.id]: 'scan_failed' }))
+      }
+      setScanProgressText(`${doneCount} of ${total} Walls Scan Ho Chuki Hain`)
+    }
+
+    setIsScanningAll(false)
+    if (doneCount > 0) {
+      setStatusMessage(`${doneCount} of ${total} walls scanned. Choose designs for each wall!`)
+    }
+  }
+
+  const handleRetryWallScan = async (wallId: string) => {
+    if (!roomProject || isScanningAll) return
+    setScanQueueState((prev) => ({ ...prev, [wallId]: 'scanning' }))
+    const result = await scanRoomWallById(roomProject.id, wallId, null, null, false)
+    setScanQueueState((prev) => ({
+      ...prev,
+      [wallId]: result ? 'scan_complete' : 'scan_failed',
+    }))
+  }
+
+  const handleUndoRoom = () => {
+    if (undoStack.length === 0 || !roomProject) return
+    const prevJson = undoStack[undoStack.length - 1]
+    setUndoStack((s) => s.slice(0, -1))
+    setRedoStack((s) => [...s, JSON.stringify(roomProject)])
+    const restored: RoomProject = JSON.parse(prevJson)
+    setRoomProject(restored)
+    const active = restored.walls?.find((w) => w.id === activeRoomWallId) || restored.walls?.[0]
+    if (active) loadRoomWallIntoEditor(active)
+    setStatusMessage('Undid last wall design change.')
+  }
+
+  const handleRedoRoom = () => {
+    if (redoStack.length === 0 || !roomProject) return
+    const nextJson = redoStack[redoStack.length - 1]
+    setRedoStack((s) => s.slice(0, -1))
+    setUndoStack((s) => [...s, JSON.stringify(roomProject)])
+    const restored: RoomProject = JSON.parse(nextJson)
+    setRoomProject(restored)
+    const active = restored.walls?.find((w) => w.id === activeRoomWallId) || restored.walls?.[0]
+    if (active) loadRoomWallIntoEditor(active)
+    setStatusMessage('Redid wall design change.')
+  }
+
+  const handleOpenSavedProjects = async () => {
+    setSavedProjectsOpen(true)
+    setSavedProjectsLoading(true)
+    try {
+      const res = await fetch(apiUrl('/api/rooms'))
+      const data = await res.json()
+      setSavedRoomsList(Array.isArray(data.rooms) ? data.rooms : [])
+    } catch {
+      setSavedRoomsList([])
+    } finally {
+      setSavedProjectsLoading(false)
+    }
+  }
+
+  const handleOpenSavedRoom = async (roomId: string) => {
+    setSavedProjectsOpen(false)
+    try {
+      const res = await fetch(apiUrl(`/api/rooms/${roomId}`))
+      const data = await res.json()
+      if (!data.room) return
+      const room: RoomProject = data.room
+      setRoomProject(room)
+      setRoomNameDraft(room.roomName)
+      localStorage.setItem(LAST_ROOM_KEY, room.id)
+      const combinedMats = [...(room.customMaterials || []), ...materials]
+      if (room.customMaterials) setCustomMaterials(room.customMaterials)
+      if (room.walls?.length > 0) {
+        loadRoomWallIntoEditor(room.walls[0], combinedMats)
+        const previews: Record<string, string> = {}
+        const tex3D: Record<string, string> = {}
+        for (const w of room.walls) {
+          const hasMask = Array.isArray(w.walls) && w.walls.some((p) => p.polygon?.length >= 3)
+          const m = combinedMats.find((item) => item.id === w.design?.materialId)
+          let designedUrl: string | null = null
+          if (m && hasMask) {
+            designedUrl = await renderRoomWallPreview(w, m)
+            if (designedUrl) previews[w.id] = designedUrl
+          }
+          const t = await build3DTextureForWall(w, designedUrl)
+          if (t) tex3D[w.id] = t
+        }
+        setRoomPreviewMap(previews)
+        setRoom3DTextureMap(tex3D)
+      }
+      computeWorkflowFromRoom(room)
+      setStatusMessage(`Loaded room project "${room.roomName}" (0 AI calls).`)
+    } catch {
+      setApiError('Unable to load saved room project.')
+    }
+  }
+
+  const handleCreate3DRoom = async () => {
+    if (!canCreate3DRoom || !roomProject) {
+      setApiError(
+        `Cannot create 3D room yet. Missing: ${missingRequirements.join(', ')}.`
+      )
+      return
+    }
+    const nextTex3D: Record<string, string> = { ...room3DTextureMap }
+    for (const w of roomProject.walls) {
+      if (!nextTex3D[w.id]) {
+        const designedUrl = roomPreviewMap[w.id] || w.design?.savedPreview || null
+        const t = await build3DTextureForWall(w, designedUrl)
+        if (t) nextTex3D[w.id] = t
+      }
+    }
+    setRoom3DTextureMap(nextTex3D)
+    localStorage.setItem(`atelier_3d_created_${roomProject.id}`, '1')
+    setIs3DCreated(true)
+    setRoomNeedsUpdate(false)
+    setStudioWorkspaceView('3d')
+    setWorkflowStep(5)
+    setStatusMessage('3D Room created from your 4 scanned walls with floor excluded (0 AI calls).')
+  }
+
   const handleDownload = () => {
+    if (studioWorkspaceView === '3d' && snapshot3DFnRef.current) {
+      const snap = snapshot3DFnRef.current()
+      if (snap) {
+        const link = document.createElement('a')
+        link.href = snap
+        link.download = `atelier-3d-room-${roomProject?.roomName || 'design'}.png`
+        link.click()
+        return
+      }
+    }
     const href = viewMode === 'original' ? originalImage.url : designedImage || originalImage.url
     const link = document.createElement('a')
     link.href = href
@@ -1890,6 +2301,94 @@ export default function WallStudio({
         </div>
       )}
 
+      <div className="mt-5">
+        <StudioStepper
+          currentStep={workflowStep}
+          onSelectStep={(step) => {
+            if (step >= 3 && !canCreate3DRoom) {
+              setApiError(`Complete all 4 wall photos & scans first. Missing: ${missingRequirements.join(', ')}.`)
+              return
+            }
+            if (step >= 5 && !is3DCreated) {
+              setApiError('Click "3D Room Banayein" to create your 3D room first.')
+              return
+            }
+            setWorkflowStep(step)
+            if (step === 4 || step === 5) {
+              setStudioWorkspaceView('3d')
+            } else if (step === 3) {
+              setStudioWorkspaceView('wall')
+            }
+          }}
+          advancedMode={advancedMode}
+          onToggleAdvancedMode={setAdvancedMode}
+          canUndo={undoStack.length > 0}
+          canRedo={redoStack.length > 0}
+          onUndo={handleUndoRoom}
+          onRedo={handleRedoRoom}
+          onOpenSavedProjects={handleOpenSavedProjects}
+          autoSaveStatus={autoSaveStatus}
+          has3DRoom={is3DCreated}
+          canAccessDesign={canCreate3DRoom}
+          canAccess3D={is3DCreated}
+        />
+      </div>
+
+      {roomNeedsUpdate && (
+        <div
+          data-testid="room-needs-update-banner"
+          className="mt-4 flex items-center justify-between gap-3 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs font-medium text-amber-950"
+        >
+          <span>
+            3D room needs an update because a wall photo was removed. Upload &amp; scan all 4 walls,
+            then click &ldquo;3D Room Banayein&rdquo;.
+          </span>
+          <button
+            type="button"
+            onClick={() => setRoomNeedsUpdate(false)}
+            className="rounded-lg p-1 text-amber-800 hover:bg-amber-100"
+            aria-label="Dismiss update notice"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {isRestoringRoom ? (
+        <div
+          data-testid="studio-restoring"
+          className="mt-5 flex flex-col items-center justify-center rounded-3xl border border-[#E5DDD0] bg-white p-12 text-center shadow-xs"
+        >
+          <Loader2 className="h-8 w-8 animate-spin text-[#B68F5E]" />
+          <p className="mt-3 text-sm font-semibold text-[#1C1B19]">
+            Restoring your saved room project…
+          </p>
+        </div>
+      ) : workflowStep <= 2 ? (
+        <div className="mt-5">
+          <WallUploadStep
+            roomWalls={roomProject?.walls || []}
+            previewMap={roomPreviewMap}
+            scanQueueState={scanQueueState}
+            isScanningAll={isScanningAll}
+            scanProgressText={scanProgressText}
+            onUploadPhoto={handleAssignWallPhoto}
+            onRequestRemovePhoto={(wall, title) => setRemovePhotoTarget({ wall, title })}
+            onPreviewWall={(wall, title) => setWallPreviewTarget({ wall, title })}
+            onScanAllWalls={handleScanAllWalls}
+            onRetryWallScan={handleRetryWallScan}
+            onProceedToDesign={() => {
+              if (!canCreate3DRoom) {
+                setApiError(`Complete all 4 wall scans first. Missing: ${missingRequirements.join(', ')}.`)
+                return
+              }
+              setWorkflowStep(3)
+              setStudioWorkspaceView('wall')
+            }}
+          />
+        </div>
+      ) : (
+        <>
       <div className="mt-5 flex flex-col gap-3 rounded-2xl border border-[#E5DDD0] bg-white p-4 shadow-xs">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
@@ -1935,8 +2434,9 @@ export default function WallStudio({
               </button>
               <button
                 type="button"
-                onClick={() => setStudioWorkspaceView('3d')}
-                className={`inline-flex items-center gap-1 rounded-lg px-3 py-1 text-xs font-semibold ${
+                disabled={!canCreate3DRoom}
+                onClick={handleCreate3DRoom}
+                className={`inline-flex items-center gap-1 rounded-lg px-3 py-1 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-40 ${
                   studioWorkspaceView === '3d' ? 'bg-[#1C1B19] text-white' : 'text-[#5D574F]'
                 }`}
               >
@@ -1957,7 +2457,7 @@ export default function WallStudio({
           </div>
         </div>
 
-        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
+        <div className="flex gap-2.5 overflow-x-auto pb-1.5 snap-x sm:grid sm:grid-cols-3 md:grid-cols-5 sm:overflow-visible sm:pb-0">
           {(
             [
               { slot: 'front', label: 'Front Wall' },
@@ -1986,7 +2486,7 @@ export default function WallStudio({
                 key={slot}
                 data-testid={`wall-card-${slot}`}
                 onClick={() => handleSelectSurface(slot)}
-                className={`cursor-pointer rounded-xl border p-2.5 transition ${
+                className={`min-w-[152px] shrink-0 snap-start cursor-pointer rounded-xl border p-2.5 transition sm:min-w-0 ${
                   isActive
                     ? 'border-[#1C1B19] bg-[#FAF6EF] ring-1 ring-[#1C1B19]'
                     : 'border-[#E5DDD0] bg-[#FAF8F5] hover:border-[#B68F5E]'
@@ -2028,9 +2528,20 @@ export default function WallStudio({
                       {matName || (rw ? rw.wallName : 'Upload photo')}
                     </p>
                   </div>
-                  <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                  <div className="flex flex-wrap items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                    {rw && (
+                      <button
+                        type="button"
+                        onClick={() => setWallPreviewTarget({ wall: rw, title: label })}
+                        title="Photo Dekhein"
+                        aria-label={`Preview ${label}`}
+                        className="rounded-lg border border-[#DFD7CA] bg-white p-1 text-[#1C1B19] hover:border-[#B68F5E]"
+                      >
+                        <Eye className="h-3 w-3" />
+                      </button>
+                    )}
                     <label className="cursor-pointer rounded-lg border border-[#DFD7CA] bg-white px-2 py-1 text-[10px] font-semibold text-[#1C1B19] hover:border-[#B68F5E]">
-                      {rw ? 'Replace' : 'Upload'}
+                      {rw ? 'Photo Badlein' : 'Upload'}
                       <input
                         type="file"
                         accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
@@ -2042,6 +2553,17 @@ export default function WallStudio({
                         }}
                       />
                     </label>
+                    {rw && (
+                      <button
+                        type="button"
+                        onClick={() => setRemovePhotoTarget({ wall: rw, title: label })}
+                        title="Photo Hatayein"
+                        aria-label={`Remove ${label} photo`}
+                        className="rounded-lg border border-red-200 bg-red-50 p-1 text-red-700 hover:bg-red-100"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    )}
                     {rw && hasFailed && (
                       <button
                         type="button"
@@ -2105,11 +2627,11 @@ export default function WallStudio({
         )}
       </div>
 
-      <div className="mt-5 flex flex-wrap items-center gap-2 rounded-2xl border border-[#E5DDD0] bg-white p-2.5">
+      <div className="mt-5 flex items-center gap-2 overflow-x-auto rounded-2xl border border-[#E5DDD0] bg-white p-2.5 sm:flex-wrap">
         <button
           type="button"
           onClick={() => handleSelectCategory('all')}
-          className={`rounded-xl px-4 py-2 text-xs font-semibold transition ${
+          className={`shrink-0 rounded-xl px-3.5 py-2 text-xs font-semibold transition sm:px-4 ${
             studioCategory === 'all'
               ? 'bg-[#1C1B19] text-white'
               : 'bg-[#FAF8F5] text-[#4A4640] hover:bg-[#F2ECE3]'
@@ -2125,7 +2647,7 @@ export default function WallStudio({
               key={cat.id}
               type="button"
               onClick={() => handleSelectCategory(cat.id)}
-              className={`rounded-xl px-4 py-2 text-xs font-semibold transition ${
+              className={`shrink-0 rounded-xl px-3.5 py-2 text-xs font-semibold transition sm:px-4 ${
                 active
                   ? 'bg-[#1C1B19] text-white'
                   : 'bg-[#FAF8F5] text-[#4A4640] hover:bg-[#F2ECE3]'
@@ -2135,41 +2657,117 @@ export default function WallStudio({
             </button>
           )
         })}
+        <button
+          type="button"
+          onClick={() => setIsSidebarCollapsed((c) => !c)}
+          className="ml-auto hidden shrink-0 items-center gap-1.5 rounded-xl border border-[#DFD7CA] bg-[#FAF8F5] px-3 py-2 text-xs font-semibold text-[#1C1B19] transition hover:border-[#B68F5E] lg:inline-flex"
+          title={isSidebarCollapsed ? 'Show Material Designs sidebar' : 'Collapse Material Designs sidebar'}
+        >
+          {isSidebarCollapsed ? (
+            <>
+              <PanelRightOpen className="h-3.5 w-3.5 text-[#B68F5E]" />
+              Show Materials ({rightSidebarMaterials.length})
+            </>
+          ) : (
+            <>
+              <PanelRightClose className="h-3.5 w-3.5 text-[#B68F5E]" />
+              Expand Preview
+            </>
+          )}
+        </button>
       </div>
 
       <div className="mt-5 grid gap-5 lg:grid-cols-12">
-        <div className="lg:col-span-7 flex flex-col gap-3.5">
+        <div
+          className={`${isSidebarCollapsed ? 'lg:col-span-12' : 'lg:col-span-7'} flex min-w-0 flex-col gap-3.5`}
+        >
           {studioWorkspaceView === '3d' ? (
-            <RoomCube3D
-              roomWalls={roomProject?.walls || []}
-              activeWallId={activeRoomWallId}
-              activeWallSlot={activeWallSlot}
-              selectedWallIds={selectedWallIds}
-              onToggleSelectWall={(id) =>
-                setSelectedWallIds((ids) =>
-                  ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id]
-                )
-              }
-              onSelectWallBySlot={handleSelectSurface}
-              onAssignWallPhoto={handleAssignWallPhoto}
-              onReassignSlot={handleReassignSlot}
-              onRemoveWall={handleDeleteRoomWall}
-              previewMap={roomPreviewMap}
-              roomWidthM={roomProject?.roomWidthM ?? 4.8}
-              roomDepthM={roomProject?.roomDepthM ?? 4.2}
-              roomHeightM={roomProject?.roomHeightM ?? 2.9}
-              onDimensionsChange={handleRoomDimensionsChange}
-              cameraPreset={roomProject?.cameraPreset || 'perspective'}
-              onCameraPresetChange={(preset) =>
-                handleRoomDimensionsChange({ cameraPreset: preset })
-              }
-              gridCols={effectiveCols}
-              gridRows={effectiveRows}
-              showGrid={effectiveShowGrid}
-              tilePattern={activeLayout.effectivePattern}
-              groutColor={gridConfig.groutColor}
-              groutOpacity={gridConfig.groutOpacity}
-            />
+            <>
+              <RoomCube3D
+                roomWalls={roomProject?.walls || []}
+                activeWallId={activeRoomWallId}
+                activeWallSlot={activeWallSlot}
+                selectedWallIds={selectedWallIds}
+                onToggleSelectWall={(id) =>
+                  setSelectedWallIds((ids) =>
+                    ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id]
+                  )
+                }
+                onSelectWallBySlot={handleSelectSurface}
+                onAssignWallPhoto={handleAssignWallPhoto}
+                onReassignSlot={handleReassignSlot}
+                onRemoveWall={handleDeleteRoomWall}
+                previewMap={room3DTextureMap}
+                roomWidthM={roomProject?.roomWidthM ?? 4.8}
+                roomDepthM={roomProject?.roomDepthM ?? 4.2}
+                roomHeightM={roomProject?.roomHeightM ?? 2.9}
+                onDimensionsChange={handleRoomDimensionsChange}
+                cameraPreset={roomProject?.cameraPreset || 'perspective'}
+                onCameraPresetChange={(preset) =>
+                  handleRoomDimensionsChange({ cameraPreset: preset })
+                }
+                gridCols={effectiveCols}
+                gridRows={effectiveRows}
+                showGrid={effectiveShowGrid}
+                selectedWallShowGrid={gridConfig.showGrid}
+                onGridColsChange={setHorizontalGridExact}
+                onGridRowsChange={setVerticalGridExact}
+                onToggleSelectedWallGrid={() =>
+                  setGridConfig((g) => ({
+                    ...g,
+                    showGrid: !g.showGrid,
+                    showGridLines: !g.showGrid,
+                  }))
+                }
+                globalShowGrid={show3DGrid}
+                onToggleGlobalGrid={() => {
+                  const next = !show3DGrid
+                  setShow3DGrid(next)
+                  if (roomProject) {
+                    localStorage.setItem(`atelier_3d_show_grid_${roomProject.id}`, next ? '1' : '0')
+                  }
+                }}
+                tilePattern={activeLayout.effectivePattern}
+                groutColor={gridConfig.groutColor}
+                groutOpacity={gridConfig.groutOpacity}
+                onRegisterSnapshot={(fn) => {
+                  snapshot3DFnRef.current = fn
+                }}
+              />
+
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#E5DDD0] bg-white p-3.5 shadow-xs">
+                <p className="text-xs text-[#68635B]">
+                  Click any wall in 3D or above, then pick a material on the right to edit live (0 AI
+                  credits).
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  {roomProject && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleSaveCompleteRoom()
+                        setWorkflowStep(6)
+                      }}
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-[#1C1B19] bg-white px-4 py-2 text-xs font-semibold text-[#1C1B19] hover:bg-[#FAF8F5]"
+                    >
+                      <BookmarkCheck className="h-3.5 w-3.5 text-[#B68F5E]" />
+                      Design Save Karein
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleDownload()
+                      setWorkflowStep(6)
+                    }}
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-[#B68F5E] px-4 py-2 text-xs font-semibold text-white hover:bg-[#9E7A4D]"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Download 3D Room
+                  </button>
+                </div>
+              </div>
+            </>
           ) : (
             <>
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#E5DDD0] bg-white px-3.5 py-2.5">
@@ -2306,6 +2904,25 @@ export default function WallStudio({
                 <div className="flex items-center gap-3 text-xs">
                   <button
                     type="button"
+                    data-testid="individual-grid-toggle-btn"
+                    onClick={() =>
+                      setGridConfig((g) => ({
+                        ...g,
+                        showGrid: !g.showGrid,
+                        showGridLines: !g.showGrid,
+                      }))
+                    }
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 font-semibold transition ${
+                      gridConfig.showGrid
+                        ? 'border-[#1C1B19] bg-[#1C1B19] text-white'
+                        : 'border-[#DFD7CA] bg-white text-[#1C1B19] hover:border-[#B68F5E]'
+                    }`}
+                  >
+                    <Grid3X3 className="h-3.5 w-3.5" />
+                    {gridConfig.showGrid ? 'Hide Grid' : 'Show Grid'}
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setShowMaskOverlay((s) => !s)}
                     className="inline-flex items-center gap-1 font-medium text-[#B68F5E]"
                   >
@@ -2327,7 +2944,7 @@ export default function WallStudio({
                   setIsDraggingFile(false)
                   handleFile(e.dataTransfer.files?.[0])
                 }}
-                className={`relative flex min-h-[360px] items-center justify-center overflow-auto rounded-3xl border bg-[#EAE3D8] p-3 shadow-lg sm:min-h-[450px] ${
+                className={`relative flex min-h-[260px] items-center justify-center overflow-auto rounded-3xl border bg-[#EAE3D8] p-2 shadow-lg sm:min-h-[380px] sm:p-3 lg:min-h-[450px] ${
                   isDraggingFile ? 'border-[#B68F5E] ring-4 ring-[#B68F5E]/25' : 'border-[#DFD7CA]'
                 }`}
               >
@@ -2436,7 +3053,8 @@ export default function WallStudio({
                                     y1={ln.start.y * 100}
                                     x2={ln.end.x * 100}
                                     y2={ln.end.y * 100}
-                                    stroke="rgba(255, 255, 255, 0.72)"
+                                    stroke={gridConfig.groutColor || 'rgba(255, 255, 255, 0.72)'}
+                                    strokeOpacity={gridConfig.groutOpacity ?? 0.85}
                                     strokeWidth={Math.max(0.18, gridConfig.groutMm * 0.08)}
                                   />
                                 ))}
@@ -2500,11 +3118,11 @@ export default function WallStudio({
 
               <div
                 data-testid="floating-grid-controls"
-                className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[#DFD5C5] bg-white/95 px-3.5 py-2.5 shadow-md backdrop-blur-xs"
+                className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[#DFD5C5] bg-white/95 px-3 py-2.5 shadow-md backdrop-blur-xs sm:px-3.5"
               >
-                <div className="flex items-center gap-2">
+                <div className="flex w-full items-center justify-between gap-2 sm:w-auto sm:justify-start">
                   <span className="text-[10px] font-bold uppercase tracking-wider text-[#7D766B]">
-                    Horizontal Grid
+                    Grid Columns
                   </span>
                   <div className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5DDD0] bg-[#FAF8F5] px-1.5 py-1">
                     <button
@@ -2512,23 +3130,30 @@ export default function WallStudio({
                       data-testid="grid-cols-minus"
                       disabled={effectiveCols <= 1}
                       onClick={() => stepHorizontalGrid(-1)}
-                      aria-label="Decrease horizontal grid columns"
+                      aria-label="Decrease grid columns"
                       className="flex h-7 w-7 items-center justify-center rounded-lg border border-[#DFD7CA] bg-white text-[#1C1B19] transition hover:bg-[#F2ECE3] disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       <Minus className="h-3.5 w-3.5" />
                     </button>
-                    <span
-                      data-testid="grid-cols-value"
-                      className="min-w-[74px] text-center text-xs font-bold text-[#1C1B19]"
-                    >
-                      {effectiveCols} {effectiveCols === 1 ? 'Column' : 'Columns'}
-                    </span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={100}
+                      data-testid="grid-cols-input"
+                      aria-label="Grid columns count"
+                      value={effectiveCols}
+                      onChange={(e) => {
+                        const n = Number(e.target.value)
+                        if (Number.isFinite(n) && n >= 1) setHorizontalGridExact(n)
+                      }}
+                      className="w-12 rounded-md border border-[#E5DDD0] bg-white py-0.5 text-center text-xs font-bold text-[#1C1B19]"
+                    />
                     <button
                       type="button"
                       data-testid="grid-cols-plus"
-                      disabled={effectiveCols >= 50}
+                      disabled={effectiveCols >= 100}
                       onClick={() => stepHorizontalGrid(1)}
-                      aria-label="Increase horizontal grid columns"
+                      aria-label="Increase grid columns"
                       className="flex h-7 w-7 items-center justify-center rounded-lg border border-[#DFD7CA] bg-white text-[#1C1B19] transition hover:bg-[#F2ECE3] disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       <Plus className="h-3.5 w-3.5" />
@@ -2536,9 +3161,9 @@ export default function WallStudio({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex w-full items-center justify-between gap-2 sm:w-auto sm:justify-start">
                   <span className="text-[10px] font-bold uppercase tracking-wider text-[#7D766B]">
-                    Vertical Grid
+                    Grid Rows
                   </span>
                   <div className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5DDD0] bg-[#FAF8F5] px-1.5 py-1">
                     <button
@@ -2546,23 +3171,30 @@ export default function WallStudio({
                       data-testid="grid-rows-minus"
                       disabled={effectiveRows <= 1}
                       onClick={() => stepVerticalGrid(-1)}
-                      aria-label="Decrease vertical grid rows"
+                      aria-label="Decrease grid rows"
                       className="flex h-7 w-7 items-center justify-center rounded-lg border border-[#DFD7CA] bg-white text-[#1C1B19] transition hover:bg-[#F2ECE3] disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       <Minus className="h-3.5 w-3.5" />
                     </button>
-                    <span
-                      data-testid="grid-rows-value"
-                      className="min-w-[58px] text-center text-xs font-bold text-[#1C1B19]"
-                    >
-                      {effectiveRows} {effectiveRows === 1 ? 'Row' : 'Rows'}
-                    </span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={100}
+                      data-testid="grid-rows-input"
+                      aria-label="Grid rows count"
+                      value={effectiveRows}
+                      onChange={(e) => {
+                        const n = Number(e.target.value)
+                        if (Number.isFinite(n) && n >= 1) setVerticalGridExact(n)
+                      }}
+                      className="w-12 rounded-md border border-[#E5DDD0] bg-white py-0.5 text-center text-xs font-bold text-[#1C1B19]"
+                    />
                     <button
                       type="button"
                       data-testid="grid-rows-plus"
-                      disabled={effectiveRows >= 50}
+                      disabled={effectiveRows >= 100}
                       onClick={() => stepVerticalGrid(1)}
-                      aria-label="Increase vertical grid rows"
+                      aria-label="Increase grid rows"
                       className="flex h-7 w-7 items-center justify-center rounded-lg border border-[#DFD7CA] bg-white text-[#1C1B19] transition hover:bg-[#F2ECE3] disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       <Plus className="h-3.5 w-3.5" />
@@ -2631,7 +3263,7 @@ export default function WallStudio({
                       className="inline-flex items-center gap-1.5 rounded-xl border border-[#1C1B19] px-3 py-2 text-xs font-semibold text-[#1C1B19] hover:bg-[#FAF8F5] disabled:opacity-40"
                     >
                       <BookmarkCheck className="h-3.5 w-3.5" />
-                      Save Design
+                      Design Save Karein
                     </button>
                     <button
                       type="button"
@@ -2643,6 +3275,23 @@ export default function WallStudio({
                       Download
                     </button>
                   </div>
+                </div>
+
+                {/* Large Create 3D Room CTA */}
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#EFE8DC] pt-2.5">
+                  <span className="text-[11px] text-[#756C60]">
+                    Ready to see all your walls together in interactive 3D? (0 AI credits)
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="create-3d-room-btn"
+                    disabled={!canCreate3DRoom}
+                    onClick={handleCreate3DRoom}
+                    className="inline-flex min-h-[42px] items-center gap-2 rounded-2xl bg-[#1C1B19] px-5 py-2 text-xs font-bold text-white shadow-md transition hover:bg-[#33302C] disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Box className="h-4 w-4 text-[#C6A77D]" />
+                    3D Room Banayein
+                  </button>
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#EFE8DC] pt-2.5">
@@ -2667,6 +3316,7 @@ export default function WallStudio({
             </>
           )}
 
+          {advancedMode && (
           <div
             data-testid="smart-layout-panel"
             className="rounded-2xl border border-[#E5DDD0] bg-white p-4 shadow-xs"
@@ -2765,7 +3415,7 @@ export default function WallStudio({
                             type="button"
                             data-testid="surface-cols-plus"
                             aria-label="Increase surface columns"
-                            disabled={effectiveCols >= 50}
+                            disabled={effectiveCols >= 100}
                             onClick={() => stepHorizontalGrid(1)}
                             className="flex h-6 w-6 items-center justify-center rounded-md border border-[#DFD7CA] bg-white text-[#1C1B19] disabled:opacity-40"
                           >
@@ -2797,7 +3447,7 @@ export default function WallStudio({
                             type="button"
                             data-testid="surface-rows-plus"
                             aria-label="Increase surface rows"
-                            disabled={effectiveRows >= 50}
+                            disabled={effectiveRows >= 100}
                             onClick={() => stepVerticalGrid(1)}
                             className="flex h-6 w-6 items-center justify-center rounded-md border border-[#DFD7CA] bg-white text-[#1C1B19] disabled:opacity-40"
                           >
@@ -3204,9 +3854,16 @@ export default function WallStudio({
               </div>
             )}
           </div>
+          )}
         </div>
 
-        <aside className="lg:col-span-5 flex flex-col gap-4">
+        <aside
+          className={
+            isSidebarCollapsed
+              ? 'hidden'
+              : 'lg:col-span-5 flex min-w-0 flex-col gap-4'
+          }
+        >
           <div className="flex flex-1 flex-col rounded-2xl border border-[#E5DDD0] bg-white p-4">
             <div className="flex items-center justify-between border-b border-[#EFE8DC] pb-3">
               <div>
@@ -3320,7 +3977,7 @@ export default function WallStudio({
               </div>
             )}
 
-            <div className="mt-3 grid grid-cols-3 gap-2">
+            <div className="mt-3 grid grid-cols-1 gap-2 min-[420px]:grid-cols-3">
               <select
                 value={colorFilter}
                 onChange={(e) => setColorFilter(e.target.value)}
@@ -3375,7 +4032,10 @@ export default function WallStudio({
                     title={`${mat.name} (${mat.materialType})`}
                     aria-label={mat.name}
                     aria-pressed={isSelected}
-                    onClick={() => handleSelectMaterialThumbnail(mat)}
+                    onClick={() => {
+                      handleSelectMaterialThumbnail(mat)
+                      setPreviewModalMaterial(mat)
+                    }}
                     className={`group relative aspect-[4/3] w-full overflow-hidden rounded-xl border bg-[#EAE3D8] transition-[transform,box-shadow,border-color,opacity] duration-200 ease-out focus-visible:z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B68F5E] focus-visible:ring-offset-2 ${
                       isSelected
                         ? 'z-20 scale-[1.1] border-[#1C1B19] ring-2 ring-[#1C1B19] shadow-[0_14px_30px_-6px_rgba(28,27,25,0.35),0_6px_12px_-4px_rgba(182,143,94,0.28)]'
@@ -3435,11 +4095,13 @@ export default function WallStudio({
           </div>
         </aside>
       </div>
+        </>
+      )}
 
       {fullscreen && (
-        <div className="fixed inset-0 z-50 flex flex-col bg-[#121110]/95 p-4 backdrop-blur-sm sm:p-8">
-          <div className="mx-auto flex w-full max-w-6xl items-center justify-between text-white">
-            <h3 className="font-display text-2xl font-semibold">
+        <div className="fixed inset-0 z-50 flex flex-col bg-[#121110]/95 p-3 backdrop-blur-sm sm:p-8">
+          <div className="mx-auto flex w-full max-w-6xl items-center justify-between gap-3 text-white">
+            <h3 className="truncate font-display text-xl font-semibold sm:text-2xl">
               {selectedMaterial && designedImage ? selectedMaterial.name : originalImage.name}
             </h3>
             <button
@@ -3497,11 +4159,110 @@ export default function WallStudio({
       {polygonToast && (
         <div
           role="status"
-          className="fixed right-5 bottom-5 z-50 rounded-xl bg-[#1C1B19] px-4 py-2.5 text-xs font-medium text-white shadow-xl"
+          className="fixed right-4 bottom-4 left-4 z-50 rounded-xl bg-[#1C1B19] px-4 py-2.5 text-center text-xs font-medium text-white shadow-xl sm:left-auto sm:right-5 sm:bottom-5 sm:text-left"
         >
           {polygonToast}
         </div>
       )}
+
+      <MaterialPreviewModal
+        material={previewModalMaterial}
+        activeWallLabel={activeWallSlot === 'floor' ? 'Floor' : `${activeWallSlot.toUpperCase()} Wall`}
+        onClose={() => setPreviewModalMaterial(null)}
+        onApplyDesign={(mat) => {
+          handleSelectMaterialThumbnail(mat)
+          setPreviewModalMaterial(null)
+        }}
+      />
+
+      <SavedProjectsModal
+        open={savedProjectsOpen}
+        loading={savedProjectsLoading}
+        rooms={savedRoomsList}
+        activeRoomId={roomProject?.id || null}
+        onClose={() => setSavedProjectsOpen(false)}
+        onOpenRoom={handleOpenSavedRoom}
+      />
+
+      <WallPreviewModal
+        open={Boolean(wallPreviewTarget)}
+        wallTitle={wallPreviewTarget?.title || 'Wall Preview'}
+        originalImage={wallPreviewTarget?.wall.originalImage || ''}
+        designedImage={
+          wallPreviewTarget
+            ? roomPreviewMap[wallPreviewTarget.wall.id] ||
+              wallPreviewTarget.wall.design?.savedPreview ||
+              null
+            : null
+        }
+        materialName={
+          wallPreviewTarget?.wall.design?.materialId
+            ? allMaterials.find((m) => m.id === wallPreviewTarget.wall.design?.materialId)?.name
+            : null
+        }
+        wallPolygons={wallPreviewTarget?.wall.walls || []}
+        exclusions={wallPreviewTarget?.wall.exclusions || []}
+        showGrid={Boolean(wallPreviewTarget?.wall.design?.showGrid ?? true)}
+        gridCols={wallPreviewTarget?.wall.design?.gridColumns ?? 8}
+        gridRows={wallPreviewTarget?.wall.design?.gridRows ?? 4}
+        groutColor={wallPreviewTarget?.wall.design?.groutColor || '#DCD5CA'}
+        groutMm={wallPreviewTarget?.wall.design?.groutGap ?? 3}
+        tilePattern={wallPreviewTarget?.wall.design?.tilePattern || 'straight'}
+        onToggleGrid={
+          wallPreviewTarget
+            ? async () => {
+                const targetWall = wallPreviewTarget.wall
+                const nextShow = !(targetWall.design?.showGrid ?? true)
+                setWallPreviewTarget((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        wall: {
+                          ...prev.wall,
+                          design: { ...prev.wall.design, showGrid: nextShow, showGridLines: nextShow },
+                        },
+                      }
+                    : null
+                )
+                if (targetWall.id === activeRoomWallId) {
+                  setGridConfig((g) => ({ ...g, showGrid: nextShow, showGridLines: nextShow }))
+                }
+                if (roomProject) {
+                  setRoomProject((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          walls: prev.walls.map((w) =>
+                            w.id === targetWall.id
+                              ? { ...w, design: { ...w.design, showGrid: nextShow, showGridLines: nextShow } }
+                              : w
+                          ),
+                        }
+                      : prev
+                  )
+                  await fetch(apiUrl(`/api/rooms/${roomProject.id}/walls/${targetWall.id}`), {
+                    method: 'PATCH',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ design: { showGrid: nextShow, showGridLines: nextShow } }),
+                  }).catch(() => {})
+                }
+              }
+            : undefined
+        }
+        onClose={() => setWallPreviewTarget(null)}
+      />
+
+      <RemovePhotoConfirmModal
+        open={Boolean(removePhotoTarget)}
+        wallTitle={removePhotoTarget?.title || 'Wall'}
+        onCancel={() => setRemovePhotoTarget(null)}
+        onConfirm={async () => {
+          if (!removePhotoTarget) return
+          const targetId = removePhotoTarget.wall.id
+          setRemovePhotoTarget(null)
+          await handleDeleteRoomWall(targetId)
+        }}
+      />
     </section>
   )
 }

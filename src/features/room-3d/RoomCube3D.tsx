@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'react'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
-import { Box, Check, Eye, RotateCcw, Trash2, Upload, ZoomIn, ZoomOut } from 'lucide-react'
+import { Box, Check, Eye, Grid3X3, Minus, Plus, RotateCcw, Trash2, Upload, ZoomIn, ZoomOut } from 'lucide-react'
 import { computePerspectiveGridLines } from '@/features/materials/textureEngine'
 import type { RoomWall, TilePattern, WallSlot } from '@/types/studio'
 
@@ -81,9 +81,16 @@ interface RoomCube3DProps {
   gridCols?: number
   gridRows?: number
   showGrid?: boolean
+  selectedWallShowGrid?: boolean
+  onGridColsChange?: (cols: number) => void
+  onGridRowsChange?: (rows: number) => void
+  onToggleSelectedWallGrid?: () => void
+  globalShowGrid?: boolean
+  onToggleGlobalGrid?: () => void
   tilePattern?: TilePattern | string
   groutColor?: string
   groutOpacity?: number
+  onRegisterSnapshot?: (fn: () => string | null) => void
 }
 
 export default function RoomCube3D({
@@ -106,9 +113,16 @@ export default function RoomCube3D({
   gridCols = 8,
   gridRows = 4,
   showGrid = true,
+  selectedWallShowGrid = true,
+  onGridColsChange,
+  onGridRowsChange,
+  onToggleSelectedWallGrid,
+  globalShowGrid = false,
+  onToggleGlobalGrid,
   tilePattern = 'straight',
   groutColor = '#FFFFFF',
   groutOpacity = 0.72,
+  onRegisterSnapshot,
 }: RoomCube3DProps) {
   const mountRef = useRef<HTMLDivElement | null>(null)
   const sceneRef = useRef<THREE.Scene | null>(null)
@@ -213,12 +227,22 @@ export default function RoomCube3D({
     camera.position.set(roomWidthM * 0.72, roomHeightM * 0.78, roomDepthM * 1.12)
     cameraRef.current = camera
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true })
+    const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true })
     renderer.setSize(width, height)
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
     maxAnisotropyRef.current = Math.min(16, renderer.capabilities.getMaxAnisotropy() || 4)
     container.innerHTML = ''
     container.appendChild(renderer.domElement)
+    if (onRegisterSnapshot) {
+      onRegisterSnapshot(() => {
+        try {
+          renderer.render(scene, camera)
+          return renderer.domElement.toDataURL('image/png')
+        } catch {
+          return null
+        }
+      })
+    }
 
     const controls = new OrbitControls(camera, renderer.domElement)
     controls.enableDamping = true
@@ -268,11 +292,15 @@ export default function RoomCube3D({
       if (!container) return
       const w = container.clientWidth || 720
       const h = container.clientHeight || 440
+      if (w <= 0 || h <= 0) return
       camera.aspect = w / h
       camera.updateProjectionMatrix()
       renderer.setSize(w, h)
     }
     window.addEventListener('resize', onResize)
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => onResize()) : null
+    resizeObserver?.observe(container)
 
     let animId = 0
     const animate = () => {
@@ -292,6 +320,7 @@ export default function RoomCube3D({
     return () => {
       cancelAnimationFrame(animId)
       window.removeEventListener('resize', onResize)
+      resizeObserver?.disconnect()
       renderer.domElement.removeEventListener('pointerdown', onPointerDown)
       renderer.domElement.removeEventListener('pointerup', onPointerUp)
       controls.dispose()
@@ -346,7 +375,12 @@ export default function RoomCube3D({
     const H = Math.max(2, Number(roomHeightM || 2.9))
 
     const assignedFloor = slotWallMap['floor']
-    const floorTexUrl = assignedFloor
+    const hasFloorDesignOrPhoto = Boolean(
+      assignedFloor &&
+        (assignedFloor.design?.materialId ||
+          (assignedFloor.originalImage && assignedFloor.wallName !== 'Floor'))
+    )
+    const floorTexUrl = hasFloorDesignOrPhoto && assignedFloor
       ? previewMap[assignedFloor.id] || assignedFloor.design?.savedPreview || assignedFloor.originalImage
       : null
     const floorTex = floorTexUrl
@@ -483,7 +517,7 @@ export default function RoomCube3D({
       const sGroutColor = isSelected ? groutColor : d.groutColor || '#FFFFFF'
       const sGroutOpacity = isSelected ? groutOpacity : Number(d.groutOpacity ?? 0.72)
 
-      if (sShowGrid && (sCols > 1 || sRows > 1)) {
+      if (globalShowGrid && sShowGrid && (sCols > 1 || sRows > 1)) {
         const lines = computePerspectiveGridLines({
           quad: [
             { x: 0, y: 0 },
@@ -526,6 +560,7 @@ export default function RoomCube3D({
     gridCols,
     gridRows,
     showGrid,
+    globalShowGrid,
     tilePattern,
     groutColor,
     groutOpacity,
@@ -544,15 +579,15 @@ export default function RoomCube3D({
   }
 
   return (
-    <div className="rounded-3xl border border-[#DFD7CA] bg-white p-4 shadow-lg">
+    <div className="rounded-3xl border border-[#DFD7CA] bg-white p-3 shadow-lg sm:p-4">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#EFE8DC] pb-3">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Box className="h-4 w-4 text-[#B68F5E]" />
-          <h3 className="font-display text-xl font-semibold text-[#1C1B19]">
+          <h3 className="font-display text-lg font-semibold text-[#1C1B19] sm:text-xl">
             Interactive 3D Room Cube
           </h3>
           <span className="rounded-full bg-[#F4EFE8] px-2.5 py-0.5 text-[10px] font-semibold text-[#5D574F]">
-            Drag to Rotate · Scroll to Zoom · Click Wall to Design
+            Drag to Rotate · Pinch/Scroll to Zoom
           </span>
         </div>
 
@@ -595,6 +630,19 @@ export default function RoomCube3D({
           </button>
           <button
             type="button"
+            data-testid="3d-grid-toggle-btn"
+            onClick={onToggleGlobalGrid}
+            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+              globalShowGrid
+                ? 'bg-[#1C1B19] text-white'
+                : 'border border-[#E5DDD0] bg-[#FAF8F5] text-[#4A4640] hover:border-[#B68F5E]'
+            }`}
+          >
+            <Grid3X3 className="h-3 w-3" />
+            {globalShowGrid ? 'Hide Grid' : 'Show Grid'}
+          </button>
+          <button
+            type="button"
             onClick={() => applyCameraPreset('perspective')}
             className="inline-flex items-center gap-1 rounded-lg border border-[#E5DDD0] px-2.5 py-1 text-[11px] font-medium text-[#4A4640] hover:bg-[#FAF8F5]"
           >
@@ -606,11 +654,125 @@ export default function RoomCube3D({
 
       <div
         ref={mountRef}
-        className="mt-3 h-[380px] w-full cursor-grab overflow-hidden rounded-2xl border border-[#E5DDD0] bg-[#F3EFE8] active:cursor-grabbing sm:h-[440px]"
+        className="mt-3 h-[280px] w-full cursor-grab touch-none overflow-hidden rounded-2xl border border-[#E5DDD0] bg-[#F3EFE8] active:cursor-grabbing sm:h-[360px] lg:h-[440px]"
       />
 
+      {(onGridRowsChange || onGridColsChange || onToggleSelectedWallGrid) && (
+        <div
+          data-testid="3d-selected-wall-grid-controls"
+          className="mt-3 flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[#E5DDD0] bg-[#FAF8F5] px-3 py-2.5"
+        >
+          <span className="text-[11px] font-bold text-[#1C1B19]">
+            {WALL_SLOTS.find((s) => s.id === activeWallSlot)?.label || 'Selected Wall'} Grid
+          </span>
+          <div className="flex flex-wrap items-center gap-3">
+            {onGridRowsChange && (
+              <div className="inline-flex items-center gap-1.5">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-[#68635B]">
+                  Grid Rows
+                </span>
+                <div className="inline-flex items-center gap-1 rounded-xl border border-[#E5DDD0] bg-white px-1.5 py-1">
+                  <button
+                    type="button"
+                    data-testid="3d-grid-rows-minus"
+                    disabled={gridRows <= 1}
+                    onClick={() => onGridRowsChange(Math.max(1, gridRows - 1))}
+                    aria-label="Decrease 3D wall grid rows"
+                    className="flex h-7 w-7 items-center justify-center rounded-lg border border-[#DFD7CA] bg-[#FAF8F5] text-[#1C1B19] hover:bg-[#EFE8DC] disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Minus className="h-3.5 w-3.5" />
+                  </button>
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    data-testid="3d-grid-rows-input"
+                    aria-label="3D wall grid rows"
+                    value={gridRows}
+                    onChange={(e) => {
+                      const n = Number(e.target.value)
+                      if (Number.isFinite(n) && n >= 1) onGridRowsChange(Math.min(100, Math.round(n)))
+                    }}
+                    className="w-12 rounded-md border border-[#E5DDD0] bg-white py-0.5 text-center text-xs font-bold text-[#1C1B19]"
+                  />
+                  <button
+                    type="button"
+                    data-testid="3d-grid-rows-plus"
+                    disabled={gridRows >= 100}
+                    onClick={() => onGridRowsChange(Math.min(100, gridRows + 1))}
+                    aria-label="Increase 3D wall grid rows"
+                    className="flex h-7 w-7 items-center justify-center rounded-lg border border-[#DFD7CA] bg-[#FAF8F5] text-[#1C1B19] hover:bg-[#EFE8DC] disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {onGridColsChange && (
+              <div className="inline-flex items-center gap-1.5">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-[#68635B]">
+                  Grid Columns
+                </span>
+                <div className="inline-flex items-center gap-1 rounded-xl border border-[#E5DDD0] bg-white px-1.5 py-1">
+                  <button
+                    type="button"
+                    data-testid="3d-grid-cols-minus"
+                    disabled={gridCols <= 1}
+                    onClick={() => onGridColsChange(Math.max(1, gridCols - 1))}
+                    aria-label="Decrease 3D wall grid columns"
+                    className="flex h-7 w-7 items-center justify-center rounded-lg border border-[#DFD7CA] bg-[#FAF8F5] text-[#1C1B19] hover:bg-[#EFE8DC] disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Minus className="h-3.5 w-3.5" />
+                  </button>
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    data-testid="3d-grid-cols-input"
+                    aria-label="3D wall grid columns"
+                    value={gridCols}
+                    onChange={(e) => {
+                      const n = Number(e.target.value)
+                      if (Number.isFinite(n) && n >= 1) onGridColsChange(Math.min(100, Math.round(n)))
+                    }}
+                    className="w-12 rounded-md border border-[#E5DDD0] bg-white py-0.5 text-center text-xs font-bold text-[#1C1B19]"
+                  />
+                  <button
+                    type="button"
+                    data-testid="3d-grid-cols-plus"
+                    disabled={gridCols >= 100}
+                    onClick={() => onGridColsChange(Math.min(100, gridCols + 1))}
+                    aria-label="Increase 3D wall grid columns"
+                    className="flex h-7 w-7 items-center justify-center rounded-lg border border-[#DFD7CA] bg-[#FAF8F5] text-[#1C1B19] hover:bg-[#EFE8DC] disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {onToggleSelectedWallGrid && (
+              <button
+                type="button"
+                data-testid="3d-selected-wall-grid-toggle"
+                onClick={onToggleSelectedWallGrid}
+                className={`inline-flex items-center gap-1 rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
+                  selectedWallShowGrid
+                    ? 'border-[#1C1B19] bg-[#1C1B19] text-white'
+                    : 'border-[#E5DDD0] bg-white text-[#4A4640] hover:border-[#B68F5E]'
+                }`}
+              >
+                <Grid3X3 className="h-3.5 w-3.5" />
+                {selectedWallShowGrid ? 'Hide Grid' : 'Show Grid'}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       <div className="mt-3 grid gap-3 lg:grid-cols-12">
-        <div className="lg:col-span-8 grid grid-cols-2 gap-2 sm:grid-cols-4">
+        <div className="grid grid-cols-1 gap-2 min-[400px]:grid-cols-2 sm:grid-cols-3 lg:col-span-8">
           <input
             ref={slotFileInputRef}
             type="file"

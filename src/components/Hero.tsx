@@ -47,7 +47,7 @@ export default function Hero({
       id="top"
       className="relative overflow-hidden border-b border-[#E7E0D4] bg-gradient-to-b from-[#FAF8F5] via-[#F5EFE6] to-[#FAF8F5]"
     >
-      <div className="mx-auto grid max-w-7xl items-center gap-12 px-4 py-14 sm:px-6 lg:grid-cols-12 lg:px-8 lg:py-20">
+      <div className="mx-auto grid max-w-7xl items-center gap-8 px-4 py-10 sm:gap-12 sm:px-6 sm:py-14 lg:grid-cols-12 lg:px-8 lg:py-20">
         <motion.div
           initial={{ opacity: 0, y: 18 }}
           animate={{ opacity: 1, y: 0 }}
@@ -73,11 +73,11 @@ export default function Hero({
             furniture, windows, and natural lighting.
           </p>
 
-          <div className="mt-8 flex flex-wrap items-center gap-3.5">
+          <div className="mt-7 flex flex-col gap-3 sm:mt-8 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3.5">
             <button
               type="button"
               onClick={onStartDesigning}
-              className="inline-flex items-center gap-2 rounded-full bg-[#1C1B19] px-7 py-3.5 text-sm font-semibold text-[#FAF8F5] shadow-md transition hover:bg-[#322F2B]"
+              className="inline-flex w-full items-center justify-center gap-2 rounded-full bg-[#1C1B19] px-7 py-3.5 text-sm font-semibold text-[#FAF8F5] shadow-md transition hover:bg-[#322F2B] sm:w-auto"
             >
               Start Designing
               <ArrowRight className="h-4 w-4 text-[#C6A77D]" />
@@ -86,13 +86,13 @@ export default function Hero({
             <button
               type="button"
               onClick={onExploreMaterials}
-              className="inline-flex items-center gap-2 rounded-full border border-[#CFC5B6] bg-white px-7 py-3.5 text-sm font-semibold text-[#1C1B19] transition hover:border-[#1C1B19] hover:bg-[#F5EFE6]"
+              className="inline-flex w-full items-center justify-center gap-2 rounded-full border border-[#CFC5B6] bg-white px-7 py-3.5 text-sm font-semibold text-[#1C1B19] transition hover:border-[#1C1B19] hover:bg-[#F5EFE6] sm:w-auto"
             >
               Explore Materials
             </button>
           </div>
 
-          <div className="mt-8 grid grid-cols-3 gap-4 border-t border-[#E4DCD0] pt-6 text-xs text-[#615A51]">
+          <div className="mt-7 grid grid-cols-1 gap-2.5 border-t border-[#E4DCD0] pt-5 text-xs text-[#615A51] sm:mt-8 sm:grid-cols-3 sm:gap-4 sm:pt-6">
             <div className="flex items-center gap-2">
               <CheckCircle2 className="h-4 w-4 shrink-0 text-[#B68F5E]" />
               <span>6 Material Categories</span>

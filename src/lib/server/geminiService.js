@@ -222,10 +222,20 @@ Analyze this room photograph (${width || 'unknown'}x${height || 'unknown'}) and 
       "polygon": [{"x": 0.05, "y": 0.08}, {"x": 0.95, "y": 0.08}, {"x": 0.95, "y": 0.68}, {"x": 0.05, "y": 0.68}]
     }
   ],
+  "floor": {
+    "detected": true,
+    "confidence": 0.9,
+    "uncertain": false,
+    "polygon": [{"x": 0.0, "y": 0.70}, {"x": 1.0, "y": 0.70}, {"x": 1.0, "y": 1.0}, {"x": 0.0, "y": 1.0}]
+  },
+  "ceiling": {
+    "detected": true,
+    "polygon": [{"x": 0.0, "y": 0.0}, {"x": 1.0, "y": 0.0}, {"x": 1.0, "y": 0.07}, {"x": 0.0, "y": 0.07}]
+  },
   "exclusions": [
     {
       "id": "excl-1",
-      "type": "ac_unit | window | door | switch | socket | furniture | tv | artwork",
+      "type": "sofa | chair | table | curtain | door | window | wall_decor | ac_unit | switch | socket | tv | artwork | furniture",
       "label": "Split AC Unit",
       "polygon": [{"x": 0.2, "y": 0.1}, {"x": 0.4, "y": 0.1}, {"x": 0.4, "y": 0.2}, {"x": 0.2, "y": 0.2}]
     }
@@ -233,8 +243,10 @@ Analyze this room photograph (${width || 'unknown'}x${height || 'unknown'}) and 
 }
 Rules:
 - All x and y coordinates MUST be normalized between 0.0 and 1.0.
-- Trace actual wall boundaries and corners (do NOT force a rectangle if the wall is angled).
-- Detect EVERY AC unit, door, window, electrical switch, socket, TV, artwork, and furniture overlapping the walls in "exclusions".
+- Trace actual wall boundaries and corners (do NOT force a rectangle if the wall is angled). Do NOT include the floor or ceiling inside "walls".
+- Segment the visible floor region in "floor". If no floor is visible in the photo, set "floor.detected": false and "floor.polygon": [].
+- If the floor-wall boundary is occluded by furniture or unclear, set "floor.uncertain": true.
+- Detect EVERY sofa, chair, table, curtain, door, window, wall decoration, AC unit, electrical switch, socket, TV, artwork, and furniture in "exclusions" so they are preserved and never treated as floor or wall material.
 - If multiple walls are visible, include each distinct wall in "walls".`
 
   try {
